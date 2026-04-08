@@ -1,0 +1,530 @@
+
+clear all
+clc
+num_runs = 1;
+HV_values = zeros(num_runs, 1);
+IGD_values = zeros(num_runs, 1);
+GD_values = zeros(num_runs, 1);
+
+for run = 1:num_runs
+    fprintf('Running experiment %d/%d\n', run, num_runs);
+%%
+%定义
+drawing_flag = 1;
+TestProblem='MW3';
+
+% 创建问题实例
+ problem = MW3();
+fobj = cec09(TestProblem);
+nVar=15;
+xrange = xboundary(TestProblem, nVar);
+lb=xrange(:,1)';
+ub=xrange(:,2)';
+
+%% 参数设置
+VarSize=[1 nVar];
+
+GreyWolves_num=100;
+MaxIt=1000;  % Maximum Number of Iterations
+Archive_size=100;   % Repository Size
+
+%%
+%参数
+alpha=0.1;  % Grid Inflation Parameter
+nGrid=10;   % Number of Grids per each Dimension
+beta=4; %=4;    % Leader Selection Pressure Parameter
+gamma=1;    % Extra (to be deleted) Repository Member Selection Pressure
+
+% 圆映射参数
+mu = (sqrt(5)-1)/2;   % 对应公式中的μ
+T = 0.7;    % 对应公式中的T
+
+ % DOA融合参数
+DOA_groups = 5;          % 分组数量
+explore_ratio = 0.9;     % 探索阶段占比 
+explore_phase = round(MaxIt * explore_ratio); % 探索阶段迭代次数
+% MOGWO main loop
+a_min = 0.1;    % a的最小值
+a_max = 2;    % a的最大值
+
+%%
+%灰狼粒子初始化
+GreyWolves=CreateEmptyParticle(GreyWolves_num);
+      for i = 1:GreyWolves_num 
+        GreyWolves(i).Velocity = zeros(1, nVar); 
+        GreyWolves(i).Position = zeros(1, nVar); 
+      if i <= GreyWolves_num/2
+        for j = 1:nVar 
+            % 圆映射混沌序列生成
+            x = rand();  % 初始随机值
+            % 迭代10次增强混沌特性
+            for k = 1:10
+                x = mod(x + mu - (T/(2*pi))*sin(2*pi*x), 1);
+            end
+            % 缩放到变量范围[lb(j), ub(j)]
+            GreyWolves(i).Position(1,j) = lb(j) + x * (ub(j) - lb(j)); 
+        end 
+      else% LHS初始化（需添加LHS采样函数）
+            lhs_samples = lhsdesign(1, nVar);
+            GreyWolves(i).Position = lb + lhs_samples .* (ub - lb);
+      end 
+        % 计算初始成本
+        GreyWolves(i).Cost = fobj(GreyWolves(i).Position')';  
+      %约束部分
+      [y, c] = fobj(GreyWolves(i).Position');
+      GreyWolves(i).Cost = y';
+      GreyWolves(i).Constraints = c;
+      GreyWolves(i).CV = sum(max(c, 0));
+      end
+
+[GreyWolves, F] = NonDominatedSorting(GreyWolves);
+% 计算拥挤距离
+GreyWolves = CalcCrowdingDistance(GreyWolves, F);
+% 按等级和拥挤距离排序种群
+[GreyWolves, F] = SortPopulation(GreyWolves);
+%提取F1
+F1 = GreyWolves(F{1});
+% 非支配解存档
+Archive = []; % 初始化存档为空
+Archive = [Archive; F1]; % 将非支配解加入存档
+
+Archive=DetermineDomination(Archive);
+Archive=GetNonDominatedParticles(Archive);
+    
+Archive_costs=GetCosts(Archive);
+G=CreateHypercubes(Archive_costs,nGrid,alpha);
+
+for i=1:numel(Archive)
+    [Archive(i).GridIndex Archive(i).GridSubIndex]=GetGridIndex(Archive(i),G);
+end
+
+% 定义理想点（各目标的最小值）
+z_ideal = min(Archive_costs');  % 对于最小化问题来说，理想点就是每个目标的最小值
+% 计算每个解到理想点的欧氏距离
+distances = sqrt(sum((Archive_costs' - z_ideal).^2, 2));
+% 找出最近的解
+[~, idx] = min(distances);
+% 提取该解的位置和目标函数值
+GreyWolves_Best_Position= Archive(idx).Position;
+Archive_costs_T = Archive_costs';  % 变成 [N x nObj]
+GreyWolves_Best_Cost = Archive_costs_T(idx, :);
+
+initial_diversity = calculate_diversity(GreyWolves);
+%%
+%迭代开始
+for it=1:MaxIt
+%设置参数
+%           beta = 6 - (6-2) * (it/MaxIt);
+           a = a_min + (a_max - a_min) * exp(-2 * (it/MaxIt)^4);
+%%
+%DOA干扰种群
+    if it <= explore_phase
+        group_size = floor(GreyWolves_num / DOA_groups);
+     for g = 1:DOA_groups
+        start_idx = (g-1)*group_size + 1;
+        end_idx = min(g*group_size, GreyWolves_num);
+        group = GreyWolves(start_idx:end_idx);
+        k = max(2, ceil(nVar/(3*g)));
+        theta = cos((it/explore_phase)*pi/2) + 1e-5; % 余弦衰减因子
+        for j = 1:numel(group)
+            in = randperm(nVar, k);
+            delta = theta*(ub(in)-lb(in)).*rand(1,k);
+            group(j).Position(in) = group(j).Position(in) + delta;
+            % 边界检查与修复
+            for d = 1:nVar
+                if group(j).Position(d) < lb(d) || group(j).Position(d) > ub(d)
+                    if nVar > 20
+                        sel = randi(GreyWolves_num);
+                        group(j).Position(d) = GreyWolves(sel).Position(d);
+                    else
+                        group(j).Position(d) = lb(d) + (ub(d)-lb(d)) * rand();
+                    end
+                end
+            end
+        end
+        % 写回种群 
+        GreyWolves(start_idx:end_idx) = group;
+     end     
+    end
+%%
+%灰狼算法位置更新
+    for i=1:GreyWolves_num
+        clear rep2
+        clear rep3
+        % Choose the alpha, beta, and delta grey wolves
+        Delta=SelectLeader(Archive,beta);
+        Beta=SelectLeader(Archive,beta);             
+        Alpha=SelectLeader(Archive,beta);
+        
+        if size(Archive,1)>1
+            counter=0;
+            for newi=1:size(Archive,1)
+                if sum(Delta.Position~=Archive(newi).Position)~=0
+                    counter=counter+1;
+                    rep2(counter,1)=Archive(newi);
+                end
+            end
+            Beta=SelectLeader(rep2,beta);
+        end
+
+        if size(Archive,1)>2
+            counter=0;
+            for newi=1:size(rep2,1)
+                if sum(Beta.Position~=rep2(newi).Position)~=0
+                    counter=counter+1;
+                    rep3(counter,1)=rep2(newi);
+                end
+            end
+            Alpha=SelectLeader(rep3,beta);
+        end
+        
+
+        cc=2.*rand(1, nVar);
+        D=abs(cc.*Delta.Position-GreyWolves(i).Position);
+        A=2.*a.*rand(1, nVar)-a;
+        X1=Delta.Position-A.*abs(D);
+        
+        cc=2.*rand(1, nVar);
+        D=abs(cc.*Beta.Position-GreyWolves(i).Position);
+        A=2.*a.*rand()-a;
+        X2=Beta.Position-A.*abs(D);
+
+        cc=2.*rand(1, nVar);
+        D=abs(cc.*Alpha.Position-GreyWolves(i).Position);
+        A=2.*a.*rand()-a;
+        X3=Alpha.Position-A.*abs(D);
+%%
+% 引入Levy飞行机制 
+         % 在主循环中添加以下参数调整逻辑
+
+          % 初期低 beta，高概率；后期适度保留一定扰动
+           levy_beta = 0.6 + 1.2 * (it / MaxIt);       % beta ↑ → 步长 ↓，探索减弱
+           levy_prob = 0.8 - 0.05 * (it / MaxIt);  % 从 0.8 → 0.05
+           levy_prob = max(levy_prob, 0.05);       % 保留最小扰动概率
+
+         if rand < levy_prob 
+         % 使用Levy飞行更新位置 
+             target_idx = randi(length(Archive));
+             target_pos = Archive(target_idx).Position;
+             GreyWolves(i).Position = levy_flight(GreyWolves(i).Position, target_pos, a, levy_beta, lb, ub); 
+             
+         else 
+             
+          %标准GWO位置更新 
+              GreyWolves(i).Position=(X1+X2+X3)./3;
+         end 
+         GreyWolves(i).Position=min(max(GreyWolves(i).Position,lb),ub);
+        
+         [y, c] = fobj(GreyWolves(i).Position');
+         GreyWolves(i).Cost = y';
+         GreyWolves(i).Constraints = c;
+         GreyWolves(i).CV = sum(max(c, 0));
+         GreyWolves(i).Best.Position=GreyWolves(i).Position;
+         GreyWolves(i).Best.Cost=GreyWolves(i).Cost;
+%%
+%柯西高斯变异
+            mutation_prob = 0.4 + 0.4*(1 - it/MaxIt);  % 从0.8线性降至0.4
+            % 动态权重调整
+            if rand() < mutation_prob
+           % 动态权重调整初期：柯西变异主导（大步长跳跃）后期：高斯变异主导（局部精细搜索）
+           lambda1 = 0.8 - (it/MaxIt)*0.6;  % 柯西权重从0.8降至0.2
+           lambda2 = 0.2 + (it/MaxIt)*0.6;  % 高斯权重从0.2增至0.8
+
+           % 灰狼个体的原始位置
+           current_position = GreyWolves(i).Position;
+            new_position = current_position .* ...
+                (1 + lambda1 * cauchy_distribution() + lambda2 * gauss_distribution());
+            % 边界处理
+            new_position = min(max(new_position, lb), ub);
+           % 计算新位置的适应度值
+    [y, c] = fobj(new_position');
+    new_cost = y';
+    new_Constraints = c;
+    new_CV = sum(max(c, 0));
+
+    % 构建新个体结构体
+    new_wolf.Position = new_position;
+    new_wolf.Cost = new_cost;
+    new_wolf.Constraints = new_Constraints;
+    new_wolf.CV = new_CV;
+
+    % 使用支配关系进行比较
+    if Dominates(new_wolf, GreyWolves(i))  % 新解支配当前个体
+         GreyWolves(i).Position = new_position;
+         GreyWolves(i).Cost = new_cost;
+         GreyWolves(i).Constraints = new_Constraints;
+         GreyWolves(i).CV = new_CV;
+         GreyWolves(i).Best.Position=GreyWolves(i).Position;
+         GreyWolves(i).Best.Cost=GreyWolves(i).Cost;
+    elseif ~Dominates(GreyWolves(i), new_wolf)  % 互不支配
+        if rand() < 0.5  % 随机选择一个保留
+         GreyWolves(i).Position = new_position;
+         GreyWolves(i).Cost = new_cost;
+         GreyWolves(i).Constraints = new_Constraints;
+         GreyWolves(i).CV = new_CV;
+         GreyWolves(i).Best.Position=GreyWolves(i).Position;
+         GreyWolves(i).Best.Cost=GreyWolves(i).Cost;
+        end
+    end
+end
+end
+ %%
+for i=1:numel(GreyWolves)
+    [GreyWolves(i).GridIndex GreyWolves(i).GridSubIndex]=GetGridIndex(GreyWolves(i),G);
+end
+ 
+[GreyWolves, F] = NonDominatedSorting(GreyWolves);
+
+% 计算拥挤距离
+GreyWolves = CalcCrowdingDistance(GreyWolves, F);
+
+% 按等级和拥挤距离排序种群
+[GreyWolves, F] = SortPopulation(GreyWolves);
+
+F1 = GreyWolves(F{1});
+% F1 = RemoveDuplicates(F1);  % 在加入 Archive 前先去重
+
+% 非支配解存档
+Archive = [Archive; F1]; % 将非支配解加入存档
+
+ % 重新筛选非支配解
+Archive = DetermineDomination(Archive);
+Archive = GetNonDominatedParticles(Archive);
+
+% ====== 新增重复解删除代码 ======
+% Archive = RemoveDuplicates(Archive);  % 在加入 Archive 前先去重
+
+%%
+    for i=1:numel(Archive)
+        [Archive(i).GridIndex Archive(i).GridSubIndex]=GetGridIndex(Archive(i),G);
+    end
+    
+    if numel(Archive)>Archive_size
+        EXTRA=numel(Archive)-Archive_size;
+        Archive=DeleteFromRep(Archive,EXTRA,gamma);
+        %提取当前 Archive 中所有个体的目标函数值（costs），用于重新构建网格划分
+        Archive_costs=GetCosts(Archive);
+        G=CreateHypercubes(Archive_costs,nGrid,alpha);
+    end 
+    disp(['In iteration ' num2str(it) ': Number of solutions in the archive = ' num2str(numel(Archive))]);
+    save results
+    [Archive, F] = NonDominatedSorting(Archive);
+
+% 计算拥挤距离
+    Archive = CalcCrowdingDistance(Archive, F);
+
+% 按等级和拥挤距离排序种群
+     [Archive, F] = SortPopulation(Archive);
+
+%% === 随机重启增强模块 ===
+% 每隔固定代数对表现差的个体执行随机重启，以保持多样性并帮助跳出局部最优
+if mod(it, 50) == 0
+    % 使用当前 GreyWolves 的非支配排序和拥挤距离来确定“差”的个体
+    [GreyWolves, F_temp] = NonDominatedSorting(GreyWolves);
+    GreyWolves = CalcCrowdingDistance(GreyWolves, F_temp);
+    [GreyWolves, F_temp] = SortPopulation(GreyWolves);
+
+    % 选择最差的一层（最后的 Pareto 层）
+    worst_layer = F_temp{end}(:);  % 转列向量更稳妥
+    restart_ratio = 0.10;          % 重启比例（可调整）
+    num_restart = max(1, round(restart_ratio * GreyWolves_num));
+
+    % 初始化选择的索引
+    selected_idx = [];
+
+    if numel(worst_layer) >= num_restart
+        selected_idx = worst_layer(1:num_restart);
+    else
+        % 先放入最差层
+        selected_idx = worst_layer;
+        remaining = num_restart - numel(selected_idx);
+
+        % 从倒数第二层、第三层依次补充，直到数量足够
+        layer_idx = numel(F_temp) - 1;
+        while remaining > 0 && layer_idx >= 1
+            prev_layer = F_temp{layer_idx}(:);
+            take_n = min(remaining, numel(prev_layer));
+            if take_n > 0
+                selected_idx = [selected_idx; prev_layer(1:take_n)];
+                remaining = num_restart - numel(selected_idx);
+            end
+            layer_idx = layer_idx - 1;
+        end
+
+        % 如果还不够，从整个种群里随机补齐（避免重复）
+        if numel(selected_idx) < num_restart
+            candidates = setdiff((1:GreyWolves_num)', selected_idx);
+            need = num_restart - numel(selected_idx);
+            rand_take = candidates(randperm(numel(candidates), min(need, numel(candidates))));
+            selected_idx = [selected_idx; rand_take(:)];
+        end
+    end
+
+    % 去重并保证数量
+    selected_idx = unique(selected_idx, 'stable');
+    if numel(selected_idx) > num_restart
+        selected_idx = selected_idx(1:num_restart);
+    end
+
+    % === 执行随机重启（在决策空间内均匀采样） ===
+    for ridx = 1:numel(selected_idx)
+        j = selected_idx(ridx);
+        GreyWolves(j).Position = lb + rand(1, nVar) .* (ub - lb);
+        % 重新评估
+        [y, c] = fobj(GreyWolves(j).Position');
+        GreyWolves(j).Cost = y';
+        GreyWolves(j).Constraints = c;
+        GreyWolves(j).CV = sum(max(c, 0));
+    end
+end
+
+% (保险) 边界检查
+for i = 1:GreyWolves_num
+    GreyWolves(i).Position = min(max(GreyWolves(i).Position, lb), ub);
+end
+%%  继续原有统计/绘图/指标计算流程
+costs=GetCosts(GreyWolves);
+Archive_costs=GetCosts(Archive);
+
+% 提取可行解
+feasible_archive = Archive([Archive.CV] == 0);
+
+% 将可行解的目标函数值提取为一个数值矩阵
+if ~isempty(feasible_archive)
+    feasible_costs = GetCosts(feasible_archive);  % 假设 GetCosts 返回 [nObj x N] 矩阵
+else
+    feasible_costs = [];
+end
+% 同理提取不可行解
+infeasible_archive = Archive([Archive.CV] > 0);
+if ~isempty(infeasible_archive)
+    infeasible_costs = GetCosts(infeasible_archive);
+else
+    infeasible_costs = [];
+end
+% 判断是否存在不可行解（CV > 0）
+hasInfeasible = ~isempty(Archive) && any([Archive.CV] > 0);
+% 输出结果
+if hasInfeasible
+    disp('存在不可行解。');
+else
+    disp('所有解都是可行的。');
+end
+
+%% 绘图与指标计算（保持与你原代码一致）
+if drawing_flag && mod(it, 1) == 0  % 每1代更新一次
+
+if isempty(Archive)
+    disp('没有找到可行解，HV为0');
+    hv_value = 0;
+else
+    % 提取目标函数值和约束违反值
+    all_costs = GetCosts(Archive);        % [nObj x N]
+    all_cvs   = [Archive.CV]';             % [N x 1]
+
+    % 只保留可行解 (CV == 0)
+    feasible_idx = (all_cvs == 0);
+    if ~any(feasible_idx)
+        disp('Archive中没有可行解，HV为0');
+        hv_value = 0;
+    else
+% 提取可行解
+feasible_costs = all_costs(:, feasible_idx)';
+population_struct.best.objs = feasible_costs;
+
+% 获取真实PF
+true_PF = problem.GetOptimum(100);
+
+% === 修正：联合归一化 ===
+allF = [feasible_costs; true_PF];  % 合并算法解和真实PF
+fmin = min(allF,[],1);
+fmax = max(allF,[],1);
+
+% 归一化
+feasible_norm = (feasible_costs - fmin) ./ (fmax - fmin);
+truePF_norm   = (true_PF - fmin) ./ (fmax - fmin);
+
+% 重新赋值给结构体
+population_struct.best.objs = feasible_norm;
+
+% 调用 HV（用归一化后的 truePF）
+hv_value = HV(population_struct, truePF_norm);
+
+fprintf('HV值为: %.6f\n', hv_value);
+
+%% 计算 IGD
+if ~any(feasible_idx)
+    igd_value = inf;
+    fprintf('IGD值为: Inf (无可行解)\n');
+else
+    % 构造输入结构体
+    population_struct.best.objs = feasible_costs;
+
+    try
+        true_PF = problem.GetOptimum(100);  % 确保返回 [N x nObj]
+        igd_value = IGD(population_struct, true_PF);
+        fprintf('IGD值为: %.6f\n', igd_value);
+    catch
+        warning('无法获取真实 Pareto 前沿，跳过 IGD 计算');
+        igd_value = nan;
+    end
+end
+%% 计算 GD 
+if ~any(feasible_idx)
+    gd_value = inf;
+    fprintf('GD值为: Inf (无可行解)\n');
+else
+    % 构造输入结构体
+    population_struct.best.objs = feasible_costs;  % [N_feasible x nObj]
+
+    try
+        true_PF = problem.GetOptimum(100);  % 确保返回 [N x nObj]
+        gd_value = GD(population_struct, true_PF);
+        fprintf('GD值为: %.6f\n', gd_value);
+    catch
+        warning('无法获取真实 Pareto 前沿，跳过 GD 计算');
+        gd_value = nan;
+    end
+end
+%% 
+% 绘制真实Pareto前沿
+figure(1);
+clf;  % 清除上一次绘图内容
+plot(true_PF(:,1), true_PF(:,2), 'b-', 'LineWidth', 2);
+xlabel('f_1');
+ylabel('f_2');
+
+title_str = sprintf('Iteration %d | HV = %.4f | IGD = %.4f | GD = %.4f', ...
+                    it, hv_value, igd_value, gd_value);
+title(title_str, 'FontSize', 12, 'FontWeight', 'normal');
+grid on;
+
+% 可选：添加算法找到的近似Pareto前沿进行比较
+hold on;
+if exist('Archive', 'var') && ~isempty(Archive)
+    archive_costs = GetCosts(Archive);
+    plot(archive_costs(1,:), archive_costs(2,:), 'ro', 'MarkerSize', 8, 'MarkerFaceColor', 'r');
+    legend('True PF', 'Algorithm PF', 'Location', 'best');
+else
+    legend('True PF', 'Location', 'best');
+end
+hold off;
+       
+    end
+end
+drawnow limitrate;  % 高效刷新（limitrate 可防止卡死）
+end
+
+end
+% 存储结果
+    HV_values(run) = hv_value;
+    IGD_values(run) = igd_value;
+    GD_values(run) = gd_value;
+    % 可选：保存每次运行的 Archive
+    save(['run_', num2str(run), '_final_archive.mat'], 'Archive');
+end
+
+% 输出统计结果
+fprintf('HV: Mean = %.6f, Std = %.6f\n', mean(HV_values), std(HV_values));
+fprintf('IGD: Mean = %.6f, Std = %.6f\n', mean(IGD_values), std(IGD_values));
+fprintf('GD:  Mean = %.6f, Std = %.6f\n', mean(GD_values), std(GD_values));
